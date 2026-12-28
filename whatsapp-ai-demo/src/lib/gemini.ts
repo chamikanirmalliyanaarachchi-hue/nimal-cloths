@@ -114,7 +114,10 @@ export async function generateAgentReply(params: {
     throw new Error("Missing GEMINI_API_KEY");
   }
 
-  const model = process.env.GEMINI_BRAIN_MODEL || "gemini-3.5-flash-lite";
+  const primaryModel = process.env.GEMINI_BRAIN_MODEL || "gemini-3.6-flash";
+  const brainModels = Array.from(
+    new Set([primaryModel, "gemini-3.6-flash", "gemini-3.5-flash-lite"])
+  );
   const contents: Array<{ role: "user" | "model"; parts: Array<Record<string, unknown>> }> = [];
 
   if (params.history && params.history.length > 0) {
@@ -149,27 +152,41 @@ export async function generateAgentReply(params: {
 
   contents.push({ role: "user", parts: currentParts });
 
-  const res = await fetch(`${GEMINI_API_BASE}/${model}:generateContent?key=${apiKey}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      system_instruction: {
-        parts: [{ text: buildSystemPrompt(params.stockItems) }],
-      },
-      contents,
-      generationConfig: {
-        responseMimeType: "application/json",
-        temperature: 0.35,
-      },
-    }),
-  });
+  let data: { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> } | null = null;
+  let lastErr = "";
 
-  if (!res.ok) {
+  for (const model of brainModels) {
+    const res = await fetch(`${GEMINI_API_BASE}/${model}:generateContent?key=${apiKey}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        system_instruction: {
+          parts: [{ text: buildSystemPrompt(params.stockItems) }],
+        },
+        contents,
+        generationConfig: {
+          responseMimeType: "application/json",
+          temperature: 0.35,
+        },
+      }),
+    });
+
+    if (res.ok) {
+      data = await res.json();
+      break;
+    }
+
     const errText = await res.text();
-    throw new Error(`Gemini brain call failed: ${res.status} ${errText}`);
+    lastErr = `Gemini brain (${model}) failed: ${res.status} ${errText}`;
+    if (![429, 500, 503].includes(res.status)) {
+      throw new Error(lastErr);
+    }
+    console.warn(`${lastErr} — trying backup model...`);
   }
 
-  const data = await res.json();
+  if (!data) {
+    throw new Error(lastErr || "All Gemini brain models failed");
+  }
   const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
 
   try {
@@ -206,47 +223,59 @@ export async function synthesizeSinhalaVoice(
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return null;
 
-  // Use low-latency Flash-Lite TTS by default for fast WhatsApp replies!
-  const ttsModel = process.env.GEMINI_TTS_MODEL || "gemini-3.8-flash-lite-tts";
+  // Use low-latency Flash-Lite TTS by default, with automatic fallback model on 429/503
+  const primaryTts = process.env.GEMINI_TTS_MODEL || "gemini-3.8-flash-lite-tts";
+  const ttsModels = Array.from(
+    new Set([primaryTts, "gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"])
+  );
   const voiceName = process.env.GEMINI_TTS_VOICE || "Puck";
 
   try {
-    const res = await fetch(
-      `${GEMINI_API_BASE}/${ttsModel}:generateContent?key=${apiKey}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                {
-                  text: text.trim(),
-                },
-              ],
-            },
-          ],
-          generationConfig: {
-            responseModalities: ["AUDIO"],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: {
-                  voiceName,
+    let data: { candidates?: Array<{ content?: { parts?: Array<{ inlineData?: { data?: string; mimeType?: string } }> } }> } | null = null;
+
+    for (const ttsModel of ttsModels) {
+      const res = await fetch(
+        `${GEMINI_API_BASE}/${ttsModel}:generateContent?key=${apiKey}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  {
+                    text: text.trim(),
+                  },
+                ],
+              },
+            ],
+            generationConfig: {
+              responseModalities: ["AUDIO"],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: {
+                    voiceName,
+                  },
                 },
               },
             },
-          },
-        }),
-      }
-    );
+          }),
+        }
+      );
 
-    if (!res.ok) {
+      if (res.ok) {
+        data = await res.json();
+        break;
+      }
+
       const errText = await res.text();
-      console.error(`Gemini TTS failed: ${res.status} ${errText}`);
-      return null;
+      console.error(`Gemini TTS (${ttsModel}) failed: ${res.status} ${errText}`);
+      if (![429, 500, 503].includes(res.status)) {
+        return null;
+      }
     }
 
-    const data = await res.json();
+    if (!data) return null;
     const inlineData = data?.candidates?.[0]?.content?.parts?.[0]?.inlineData;
     if (!inlineData?.data) return null;
 
