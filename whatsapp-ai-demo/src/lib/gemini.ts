@@ -95,7 +95,6 @@ export async function generateAgentReply(params: {
 
   if (params.media) {
     for (const m of params.media) {
-      // Strip optional codec params like "; codecs=opus" for cleaner Gemini compatibility
       const cleanMime = m.mimeType.split(";")[0].trim();
       parts.push({
         inline_data: {
@@ -152,7 +151,8 @@ export async function generateAgentReply(params: {
 }
 
 /**
- * Generates Sinhala spoken audio via Gemini TTS API and encodes raw PCM to MP3 (audio/mpeg)
+ * Generates Sinhala spoken audio via Gemini TTS API and converts BOTH
+ * raw PCM (audio/L16) AND WAV (audio/wav / RIFF) outputs to MP3 (audio/mpeg),
  * because WhatsApp Cloud API rejects audio/wav uploads.
  */
 export async function synthesizeSinhalaVoice(
@@ -198,15 +198,25 @@ export async function synthesizeSinhalaVoice(
 
     const rawBytes = Buffer.from(inlineData.data, "base64");
     const mimeType: string = inlineData.mimeType || "audio/L16;rate=24000";
+    const isRiffWav =
+      rawBytes.length > 44 && rawBytes.subarray(0, 4).toString("ascii") === "RIFF";
 
-    // Convert raw 16-bit PCM to WhatsApp-compatible MP3 (audio/mpeg)
-    if (mimeType.includes("L16") || mimeType.includes("pcm")) {
-      const sampleRateMatch = mimeType.match(/rate=(\d+)/);
-      const sampleRate = sampleRateMatch ? Number(sampleRateMatch[1]) : 24000;
-      const mp3Buffer = encodePcmToMp3(rawBytes, sampleRate);
+    // Case 1: WAV container returned by Gemini 3.8 Flash TTS
+    if (isRiffWav || mimeType.includes("wav")) {
+      const { pcm, sampleRate, channels } = parseWavPcm(rawBytes);
+      const mp3Buffer = encodePcmToMp3(pcm, sampleRate, channels);
       return { audio: mp3Buffer, mimeType: "audio/mpeg" };
     }
 
+    // Case 2: Raw 16-bit PCM returned (audio/L16;rate=24000)
+    if (mimeType.includes("L16") || mimeType.includes("pcm")) {
+      const sampleRateMatch = mimeType.match(/rate=(\d+)/);
+      const sampleRate = sampleRateMatch ? Number(sampleRateMatch[1]) : 24000;
+      const mp3Buffer = encodePcmToMp3(rawBytes, sampleRate, 1);
+      return { audio: mp3Buffer, mimeType: "audio/mpeg" };
+    }
+
+    // Case 3: Already a WhatsApp-supported format (e.g., audio/mpeg, audio/ogg)
     return { audio: rawBytes, mimeType: mimeType.split(";")[0].trim() };
   } catch (err) {
     console.error("TTS synthesis error:", err);
@@ -214,29 +224,79 @@ export async function synthesizeSinhalaVoice(
   }
 }
 
-function encodePcmToMp3(pcmBuffer: Buffer, sampleRate: number): Buffer {
-  const sampleCount = Math.floor(pcmBuffer.length / 2);
-  const samples = new Int16Array(sampleCount);
-  for (let i = 0; i < sampleCount; i++) {
-    samples[i] = pcmBuffer.readInt16LE(i * 2);
+function parseWavPcm(wav: Buffer): {
+  pcm: Buffer;
+  sampleRate: number;
+  channels: number;
+} {
+  let channels = 1;
+  let sampleRate = 24000;
+  let offset = 12; // Skip "RIFF" (4) + fileSize (4) + "WAVE" (4)
+
+  while (offset + 8 <= wav.length) {
+    const chunkId = wav.subarray(offset, offset + 4).toString("ascii");
+    const chunkSize = wav.readUInt32LE(offset + 4);
+    const chunkDataStart = offset + 8;
+
+    if (chunkId === "fmt " && chunkDataStart + 16 <= wav.length) {
+      channels = wav.readUInt16LE(chunkDataStart + 2) || 1;
+      sampleRate = wav.readUInt32LE(chunkDataStart + 4) || 24000;
+    } else if (chunkId === "data") {
+      const dataEnd = Math.min(chunkDataStart + chunkSize, wav.length);
+      return {
+        pcm: wav.subarray(chunkDataStart, dataEnd),
+        sampleRate,
+        channels,
+      };
+    }
+
+    // Chunks are word-aligned (padded to even byte boundary)
+    offset = chunkDataStart + chunkSize + (chunkSize % 2);
   }
 
-  const encoder = new Mp3Encoder(1, sampleRate, 64);
+  // Fallback for standard 44-byte header
+  return { pcm: wav.subarray(44), sampleRate, channels };
+}
+
+function encodePcmToMp3(
+  pcmBuffer: Buffer,
+  sampleRate: number,
+  channels: number
+): Buffer {
+  const safeChannels = channels >= 2 ? 2 : 1;
+  const totalInt16 = Math.floor(pcmBuffer.length / 2);
+  const encoder = new Mp3Encoder(safeChannels, sampleRate, 64);
   const chunks: Buffer[] = [];
   const blockSize = 1152;
 
-  for (let i = 0; i < samples.length; i += blockSize) {
-    const slice = samples.subarray(i, i + blockSize);
-    const mp3buf = encoder.encodeBuffer(slice);
-    if (mp3buf.length > 0) {
-      chunks.push(Buffer.from(mp3buf));
+  if (safeChannels === 1) {
+    const samples = new Int16Array(totalInt16);
+    for (let i = 0; i < totalInt16; i++) {
+      samples[i] = pcmBuffer.readInt16LE(i * 2);
+    }
+    for (let i = 0; i < samples.length; i += blockSize) {
+      const mp3buf = encoder.encodeBuffer(samples.subarray(i, i + blockSize));
+      if (mp3buf.length > 0) chunks.push(Buffer.from(mp3buf));
+    }
+  } else {
+    const frameCount = Math.floor(totalInt16 / 2);
+    const left = new Int16Array(frameCount);
+    const right = new Int16Array(frameCount);
+    for (let i = 0; i < frameCount; i++) {
+      left[i] = pcmBuffer.readInt16LE(i * 4);
+      right[i] = pcmBuffer.readInt16LE(i * 4 + 2);
+    }
+    for (let i = 0; i < frameCount; i += blockSize) {
+      const mp3buf = encoder.encodeBuffer(
+        left.subarray(i, i + blockSize),
+        right.subarray(i, i + blockSize)
+      );
+      if (mp3buf.length > 0) chunks.push(Buffer.from(mp3buf));
     }
   }
 
   const endBuf = encoder.flush();
-  if (endBuf.length > 0) {
-    chunks.push(Buffer.from(endBuf));
-  }
+  if (endBuf.length > 0) chunks.push(Buffer.from(endBuf));
 
   return Buffer.concat(chunks);
 }

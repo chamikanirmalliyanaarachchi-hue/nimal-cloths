@@ -20,9 +20,6 @@ interface WhatsAppWebhookMessage {
   audio?: { id: string; voice?: boolean };
 }
 
-/**
- * Meta Webhook Verification (GET)
- */
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const mode = searchParams.get("hub.mode");
@@ -40,21 +37,18 @@ export async function GET(req: NextRequest) {
   return NextResponse.json({ error: "Verification failed" }, { status: 403 });
 }
 
-/**
- * Incoming WhatsApp Messages (POST)
- */
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const message: WhatsAppWebhookMessage | undefined =
       body?.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
 
-    // Ignore delivery/read status updates
     if (!message || !message.from) {
       return NextResponse.json({ status: "ignored" }, { status: 200 });
     }
 
     const customerPhone = message.from;
+    const customerSentVoice = message.type === "audio";
     let userText = "";
     const mediaList: IncomingMedia[] = [];
 
@@ -64,7 +58,7 @@ export async function POST(req: NextRequest) {
       userText = message.image.caption || "Customer sent a product photo.";
       const media = await downloadWhatsAppMedia(message.image.id);
       mediaList.push(media);
-    } else if (message.type === "audio" && message.audio?.id) {
+    } else if (customerSentVoice && message.audio?.id) {
       const media = await downloadWhatsAppMedia(message.audio.id);
       mediaList.push(media);
     } else {
@@ -93,11 +87,11 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 4. Send Voice Reply (if enabled & requested) with safe text fallback
+    // 4. Send Voice Reply whenever enabled AND (customer sent voice OR AI wants voice)
     const voiceEnabled = process.env.ENABLE_VOICE_REPLY === "true";
     let voiceSent = false;
 
-    if (voiceEnabled && decision.shouldSendVoice) {
+    if (voiceEnabled && (customerSentVoice || decision.shouldSendVoice)) {
       try {
         const audioRes = await synthesizeSinhalaVoice(decision.replyText);
         if (audioRes) {
