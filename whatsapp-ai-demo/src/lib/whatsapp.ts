@@ -70,7 +70,8 @@ export async function sendWhatsAppText(to: string, body: string): Promise<void> 
 export async function sendWhatsAppAudio(
   to: string,
   audioBytes: Buffer,
-  mimeType: string = "audio/mpeg"
+  mimeType: string = "audio/ogg",
+  isVoiceNote: boolean = true
 ): Promise<void> {
   const { token, phoneNumberId } = getWhatsAppConfig();
   const cleanMime = mimeType.split(";")[0].trim();
@@ -83,7 +84,7 @@ export async function sendWhatsAppAudio(
     ? "aac"
     : "mp3";
 
-  // 1. Upload media to Meta with explicit type field (required for WhatsApp Cloud API)
+  // 1. Upload media to Meta with explicit MIME type
   const form = new FormData();
   form.append("messaging_product", "whatsapp");
   form.append("type", cleanMime);
@@ -106,7 +107,14 @@ export async function sendWhatsAppAudio(
 
   const uploadData = (await uploadRes.json()) as { id: string };
 
-  // 2. Send audio message referencing uploaded media ID
+  // 2. Send as native WhatsApp Voice Message (voice: true) when audio is mono OGG/Opus
+  const audioPayload: { id: string; voice?: boolean } = {
+    id: uploadData.id,
+  };
+  if (isVoiceNote && cleanMime === "audio/ogg") {
+    audioPayload.voice = true;
+  }
+
   const sendRes = await fetch(
     `https://graph.facebook.com/${GRAPH_API_VERSION}/${phoneNumberId}/messages`,
     {
@@ -119,7 +127,7 @@ export async function sendWhatsAppAudio(
         messaging_product: "whatsapp",
         to,
         type: "audio",
-        audio: { id: uploadData.id },
+        audio: audioPayload,
       }),
     }
   );

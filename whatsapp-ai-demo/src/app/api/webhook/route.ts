@@ -98,7 +98,8 @@ export async function POST(req: NextRequest) {
           await sendWhatsAppAudio(
             customerPhone,
             audioRes.audio,
-            audioRes.mimeType
+            audioRes.mimeType,
+            audioRes.isVoiceNote
           );
           voiceSent = true;
         }

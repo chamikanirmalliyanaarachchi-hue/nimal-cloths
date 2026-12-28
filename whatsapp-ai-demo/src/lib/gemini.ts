@@ -1,5 +1,14 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { readFile, unlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
 import { Mp3Encoder } from "@breezystack/lamejs";
+import ffmpegPath from "ffmpeg-static";
 import { StockItem } from "./sheets";
+
+const execFileAsync = promisify(execFile);
 
 export interface IncomingMedia {
   base64: string;
@@ -20,6 +29,12 @@ export interface AgentDecision {
     qty: number;
     totalLkr: number;
   } | null;
+}
+
+export interface SynthesizedVoice {
+  audio: Buffer;
+  mimeType: string;
+  isVoiceNote: boolean;
 }
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
@@ -151,13 +166,13 @@ export async function generateAgentReply(params: {
 }
 
 /**
- * Generates Sinhala spoken audio via Gemini TTS API and converts BOTH
- * raw PCM (audio/L16) AND WAV (audio/wav / RIFF) outputs to MP3 (audio/mpeg),
- * because WhatsApp Cloud API rejects audio/wav uploads.
+ * Generates Sinhala spoken audio via Gemini TTS API and converts to
+ * mono OGG/Opus (audio/ogg) for a genuine WhatsApp Voice Note bubble (voice: true).
+ * Falls back to MP3 (audio/mpeg) if ffmpeg is unavailable.
  */
 export async function synthesizeSinhalaVoice(
   text: string
-): Promise<{ audio: Buffer; mimeType: string } | null> {
+): Promise<SynthesizedVoice | null> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return null;
 
@@ -201,27 +216,109 @@ export async function synthesizeSinhalaVoice(
     const isRiffWav =
       rawBytes.length > 44 && rawBytes.subarray(0, 4).toString("ascii") === "RIFF";
 
-    // Case 1: WAV container returned by Gemini 3.8 Flash TTS
-    if (isRiffWav || mimeType.includes("wav")) {
-      const { pcm, sampleRate, channels } = parseWavPcm(rawBytes);
-      const mp3Buffer = encodePcmToMp3(pcm, sampleRate, channels);
-      return { audio: mp3Buffer, mimeType: "audio/mpeg" };
-    }
+    // Build a clean WAV buffer for ffmpeg input
+    let wavBytes: Buffer | null = null;
+    let parsedPcm: { pcm: Buffer; sampleRate: number; channels: number } | null =
+      null;
 
-    // Case 2: Raw 16-bit PCM returned (audio/L16;rate=24000)
-    if (mimeType.includes("L16") || mimeType.includes("pcm")) {
+    if (isRiffWav || mimeType.includes("wav")) {
+      wavBytes = rawBytes;
+      parsedPcm = parseWavPcm(rawBytes);
+    } else if (mimeType.includes("L16") || mimeType.includes("pcm")) {
       const sampleRateMatch = mimeType.match(/rate=(\d+)/);
       const sampleRate = sampleRateMatch ? Number(sampleRateMatch[1]) : 24000;
-      const mp3Buffer = encodePcmToMp3(rawBytes, sampleRate, 1);
-      return { audio: mp3Buffer, mimeType: "audio/mpeg" };
+      wavBytes = wrapPcmAsWav(rawBytes, sampleRate, 1, 16);
+      parsedPcm = { pcm: rawBytes, sampleRate, channels: 1 };
     }
 
-    // Case 3: Already a WhatsApp-supported format (e.g., audio/mpeg, audio/ogg)
-    return { audio: rawBytes, mimeType: mimeType.split(";")[0].trim() };
+    // Primary path: encode mono OGG/Opus with ffmpeg-static for real WhatsApp voice bubble
+    if (wavBytes && ffmpegPath) {
+      try {
+        const oggBuffer = await encodeWavToOggOpus(wavBytes);
+        return { audio: oggBuffer, mimeType: "audio/ogg", isVoiceNote: true };
+      } catch (ffmpegErr) {
+        console.error("FFmpeg OGG/Opus conversion failed, falling back to MP3:", ffmpegErr);
+      }
+    }
+
+    // Fallback path: pure-JS MP3 encoding
+    if (parsedPcm) {
+      const mp3Buffer = encodePcmToMp3(
+        parsedPcm.pcm,
+        parsedPcm.sampleRate,
+        parsedPcm.channels
+      );
+      return { audio: mp3Buffer, mimeType: "audio/mpeg", isVoiceNote: false };
+    }
+
+    return {
+      audio: rawBytes,
+      mimeType: mimeType.split(";")[0].trim(),
+      isVoiceNote: mimeType.includes("ogg"),
+    };
   } catch (err) {
     console.error("TTS synthesis error:", err);
     return null;
   }
+}
+
+async function encodeWavToOggOpus(wavBytes: Buffer): Promise<Buffer> {
+  if (!ffmpegPath) {
+    throw new Error("ffmpeg-static binary path is missing");
+  }
+
+  const id = randomUUID();
+  const inPath = path.join(os.tmpdir(), `in-${id}.wav`);
+  const outPath = path.join(os.tmpdir(), `out-${id}.ogg`);
+
+  try {
+    await writeFile(inPath, wavBytes);
+    await execFileAsync(ffmpegPath, [
+      "-y",
+      "-i",
+      inPath,
+      "-vn",
+      "-c:a",
+      "libopus",
+      "-ac",
+      "1",
+      "-b:a",
+      "32k",
+      "-application",
+      "voip",
+      outPath,
+    ]);
+    return await readFile(outPath);
+  } finally {
+    await Promise.allSettled([unlink(inPath), unlink(outPath)]);
+  }
+}
+
+function wrapPcmAsWav(
+  pcmData: Buffer,
+  sampleRate: number,
+  channels: number,
+  bitDepth: number
+): Buffer {
+  const byteRate = (sampleRate * channels * bitDepth) / 8;
+  const blockAlign = (channels * bitDepth) / 8;
+  const header = Buffer.alloc(44);
+
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + pcmData.length, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitDepth, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(pcmData.length, 40);
+
+  return Buffer.concat([header, pcmData]);
 }
 
 function parseWavPcm(wav: Buffer): {
@@ -231,7 +328,7 @@ function parseWavPcm(wav: Buffer): {
 } {
   let channels = 1;
   let sampleRate = 24000;
-  let offset = 12; // Skip "RIFF" (4) + fileSize (4) + "WAVE" (4)
+  let offset = 12;
 
   while (offset + 8 <= wav.length) {
     const chunkId = wav.subarray(offset, offset + 4).toString("ascii");
@@ -250,11 +347,9 @@ function parseWavPcm(wav: Buffer): {
       };
     }
 
-    // Chunks are word-aligned (padded to even byte boundary)
     offset = chunkDataStart + chunkSize + (chunkSize % 2);
   }
 
-  // Fallback for standard 44-byte header
   return { pcm: wav.subarray(44), sampleRate, channels };
 }
 
