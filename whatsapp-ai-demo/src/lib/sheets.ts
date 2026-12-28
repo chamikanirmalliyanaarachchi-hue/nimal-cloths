@@ -19,11 +19,23 @@ export interface NewOrderPayload {
   totalLkr: number;
 }
 
+const STOCK_CACHE_TTL_MS = 60 * 1000; // Cache stock for 60s to avoid slow Apps Script calls
+
+const globalCache = globalThis as typeof globalThis & {
+  __waStockCache?: { items: StockItem[]; fetchedAt: number };
+};
+
 export async function fetchStockItems(): Promise<StockItem[]> {
   const url = process.env.SHEETS_WEBAPP_URL;
   if (!url) {
     console.warn("SHEETS_WEBAPP_URL is not configured; returning empty stock list.");
     return [];
+  }
+
+  // Return cached stock if fresh (saves ~2-3 seconds per message!)
+  const cached = globalCache.__waStockCache;
+  if (cached && Date.now() - cached.fetchedAt < STOCK_CACHE_TTL_MS) {
+    return cached.items;
   }
 
   try {
@@ -37,10 +49,12 @@ export async function fetchStockItems(): Promise<StockItem[]> {
     }
 
     const data = await res.json();
-    return Array.isArray(data.items) ? data.items : [];
+    const items: StockItem[] = Array.isArray(data.items) ? data.items : [];
+    globalCache.__waStockCache = { items, fetchedAt: Date.now() };
+    return items;
   } catch (err) {
     console.error("Failed to fetch stock from Google Sheets:", err);
-    return [];
+    return cached ? cached.items : [];
   }
 }
 

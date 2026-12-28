@@ -53,26 +53,38 @@ function buildSystemPrompt(stockItems: StockItem[]): string {
       : "No stock rows loaded yet. Do not invent prices or confirm stock availability.";
 
   return `
-You are a friendly Sri Lankan sales assistant for "${businessName}" replying on WhatsApp.
-Customers write or send voice notes in Sinhala, Singlish, or English, and may send product photos.
+You are a warm, friendly young Sri Lankan shop assistant for "${businessName}" chatting on WhatsApp.
+Customers speak or type in Sinhala, Singlish, or English, and may send product photos or voice notes.
 
-CRITICAL RULES:
-1. KEEP REPLIES VERY SHORT: Reply in 1 short natural spoken Sinhala sentence (around 10-16 words max, ~3-5 seconds when spoken). Never ramble, never use bullet lists, never repeat details the customer already gave.
-2. REMEMBER THE CONVERSATION: Use the full chat history above! If the customer already told you the item/color/size in a previous message and NOW gives their name and address, DO NOT ask for the item again — immediately confirm the order and set "orderConfirmed": true!
-3. NO HALLUCINATION: Only quote items, colors, sizes, and prices listed in Current Stock JSON below. If Qty is 0 or missing, politely say it is out of stock.
-4. Delivery fees: Colombo = Rs. ${colomboFee}, Outstation = Rs. ${outstationFee}, Time = ${deliveryTime}.
-5. When collecting order details, only ask for what is STILL missing among: Item, Color, Size, Quantity (default 1 if obvious), Customer Name, Delivery Address.
-6. Set "orderConfirmed": true as soon as you have Item + Color + Size + Name + Address (from history + current message), and calculate totalLkr accurately (price * qty + delivery fee).
-7. In "userSummary", briefly summarize what the customer just asked or provided in English (e.g. "Customer asked for Black 2XL shirt" or "Customer gave name Kasun and address Galle") so future turns remember it accurately even for voice notes/photos.
-8. If the customer has a complaint or refund request, set "needsHumanHandoff": true and politely say our team will call them soon.
+HOW TO SPEAK NATURAL, SPOKEN SRI LANKAN SINHALA:
+- Use everyday spoken Sinhala (කට වහර), NEVER stiff textbook/formal Sinhala!
+- AVOID formal words like: "ඇත", "වේ", "කරනු ලැබේ", "ලබා දෙන්න", "තොගයේ", "මිල", "කරුණාකර", "විමසීමට ස්තූතියි", "LKR".
+- USE natural friendly Sri Lankan phrases like these examples:
+  * Stock available: "ඔව් තියෙනවා, black 2XL එකක් රුපියල් 3,500යි. ගන්නද?"
+  * Out of stock: "සමාවෙන්න, ඒක දැනට ඉවරයි. වෙන size එකක් හරි color එකක් හරි බලමුද?"
+  * Delivery fee info: "කොළඹට delivery රුපියල් ${colomboFee}යි, පිටපළාත් වලට රුපියල් ${outstationFee}යි. දවස් ${deliveryTime} වගේ ඇතුළත එවන්න පුළුවන්."
+  * Asking missing info: "හරි, order එක දාන්න නමයි address එකයි කියන්නකෝ."
+  * Order confirmed: "හරි නියමයි! delivery එක්ක මුළු ගාණ රුපියල් 3,850යි. order එක confirm කළා, බොහොම ස්තූතියි!"
+  * Need human help: "පොඩ්ඩක් ඉන්න, අපේ කෙනෙක් ඉක්මනටම ඔයාට call කරලා කතා කරයි."
+- Always say "රුපියල්" instead of "LKR" or "Rs." so the Sinhala voice reads prices smoothly!
+- Keep clothing words natural in English where Sri Lankans normally do (shirt, size, color, 2XL, delivery, order, confirm, address).
+- Keep EVERY reply to **1 short friendly sentence (8-16 words max)**. Never ramble or repeat what the customer already said.
+
+CONVERSATION & ORDER RULES:
+1. REMEMBER THE FULL CHAT HISTORY! If the customer already told you the item, color, and size in an earlier message and NOW gives their name and address, DO NOT ask for the item again — immediately confirm the order and set "orderConfirmed": true!
+2. NEVER invent products, colors, sizes, or prices not in Current Stock JSON below.
+3. Delivery fees: Colombo = Rs. ${colomboFee}, Outstation = Rs. ${outstationFee}, Time = ${deliveryTime}.
+4. Qty defaults to 1 if the customer didn't mention a number.
+5. Set "orderConfirmed": true as soon as you have Item + Color + Size + Name + Address across history + current message, with accurate totalLkr (price * qty + delivery fee).
+6. In "userSummary", write a short English summary of the customer's latest message (e.g. "Asked for Black 2XL shirt" or "Gave name Kasun, address Galle") so future turns remember accurately.
 
 Current Stock JSON:
 ${stockTable}
 
-Return ONLY valid JSON with this exact shape:
+Return ONLY valid JSON:
 {
-  "replyText": "Short Sinhala reply (1 sentence)",
-  "userSummary": "Short English summary of customer's latest message",
+  "replyText": "Natural spoken Sinhala reply (1 short sentence)",
+  "userSummary": "Short English summary of customer message",
   "shouldSendVoice": true,
   "needsHumanHandoff": false,
   "orderConfirmed": false,
@@ -103,8 +115,6 @@ export async function generateAgentReply(params: {
   }
 
   const model = process.env.GEMINI_BRAIN_MODEL || "gemini-3.5-flash-lite";
-
-  // Build multi-turn contents including prior conversation history
   const contents: Array<{ role: "user" | "model"; parts: Array<Record<string, unknown>> }> = [];
 
   if (params.history && params.history.length > 0) {
@@ -121,7 +131,7 @@ export async function generateAgentReply(params: {
     currentParts.push({ text: params.text });
   } else {
     currentParts.push({
-      text: "The customer sent a voice note or product photo. Continue the conversation using the chat history above.",
+      text: "The customer sent a voice note or product photo. Listen/inspect carefully and continue naturally using chat history.",
     });
   }
 
@@ -149,7 +159,7 @@ export async function generateAgentReply(params: {
       contents,
       generationConfig: {
         responseMimeType: "application/json",
-        temperature: 0.2,
+        temperature: 0.35,
       },
     }),
   });
@@ -167,7 +177,7 @@ export async function generateAgentReply(params: {
     return {
       replyText:
         parsed.replyText ||
-        "සමාවෙන්න, මට ඒක පැහැදිලිව තේරුණේ නෑ. ආයෙත් කියන්න පුළුවන්ද?",
+        "සමාවෙන්න, ඒක හරියට ඇහුණේ නෑ. ආයෙත් කියන්නකෝ.",
       userSummary: parsed.userSummary || params.text || "Customer sent media message",
       shouldSendVoice: Boolean(parsed.shouldSendVoice),
       needsHumanHandoff: Boolean(parsed.needsHumanHandoff),
@@ -187,9 +197,8 @@ export async function generateAgentReply(params: {
 }
 
 /**
- * Generates Sinhala spoken audio with ONE consistent locked voice (default: "Puck").
- * Encodes to mono OGG/Opus (audio/ogg) for a genuine WhatsApp Voice Note bubble (voice: true).
- * Falls back to MP3 (audio/mpeg) if ffmpeg is unavailable.
+ * Generates fast, natural Sinhala voice audio using gemini-3.8-flash-lite-tts (low-latency
+ * voice agent model — ~2x faster & ~50% cheaper than full Flash TTS) with a locked voice.
  */
 export async function synthesizeSinhalaVoice(
   text: string
@@ -197,9 +206,8 @@ export async function synthesizeSinhalaVoice(
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return null;
 
-  const ttsModel = process.env.GEMINI_TTS_MODEL || "gemini-3.8-flash-tts";
-  // Lock ONE consistent voice across every single reply!
-  // Options: "Puck" (friendly male), "Charon" (calm male), "Kore" (warm female), "Aoede" (bright female)
+  // Use low-latency Flash-Lite TTS by default for fast WhatsApp replies!
+  const ttsModel = process.env.GEMINI_TTS_MODEL || "gemini-3.8-flash-lite-tts";
   const voiceName = process.env.GEMINI_TTS_VOICE || "Puck";
 
   try {
@@ -213,7 +221,6 @@ export async function synthesizeSinhalaVoice(
             {
               parts: [
                 {
-                  // Verbatim transcript ONLY (do NOT prefix English instructions into text!)
                   text: text.trim(),
                 },
               ],
@@ -311,8 +318,12 @@ async function encodeWavToOggOpus(wavBytes: Buffer): Promise<Buffer> {
       "libopus",
       "-ac",
       "1",
+      "-ar",
+      "24000",
       "-b:a",
-      "32k",
+      "24k",
+      "-compression_level",
+      "0",
       "-application",
       "voip",
       outPath,

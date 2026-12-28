@@ -57,6 +57,9 @@ export async function POST(req: NextRequest) {
     let userText = "";
     const mediaList: IncomingMedia[] = [];
 
+    // Fetch stock in parallel while downloading media (saves latency!)
+    const stockPromise = fetchStockItems();
+
     if (message.type === "text" && message.text?.body) {
       userText = message.text.body;
     } else if (message.type === "image" && message.image?.id) {
@@ -74,11 +77,10 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ status: "unsupported_type" }, { status: 200 });
     }
 
-    // 1. Fetch live stock & recent conversation history
-    const stockItems = await fetchStockItems();
+    const stockItems = await stockPromise;
     const history = getChatHistory(customerPhone);
 
-    // 2. Ask Gemini Brain (multimodal + multi-turn history)
+    // Ask Gemini Brain (multimodal + multi-turn history)
     const decision = await generateAgentReply({
       text: userText || undefined,
       media: mediaList.length > 0 ? mediaList : undefined,
@@ -86,19 +88,23 @@ export async function POST(req: NextRequest) {
       stockItems,
     });
 
-    // 3. Save conversation turns (or reset after confirmed order)
+    // Save conversation & order in parallel with TTS/voice reply!
+    const orderPromise =
+      decision.orderConfirmed && decision.orderDetails
+        ? saveOrderToSheet({
+            customerPhone,
+            ...decision.orderDetails,
+          })
+        : Promise.resolve(false);
+
     if (decision.orderConfirmed && decision.orderDetails) {
-      await saveOrderToSheet({
-        customerPhone,
-        ...decision.orderDetails,
-      });
       clearChatHistory(customerPhone);
     } else {
       appendChatTurn(customerPhone, "user", decision.userSummary);
       appendChatTurn(customerPhone, "model", decision.replyText);
     }
 
-    // 4. Send Voice Reply whenever enabled AND (customer sent voice OR AI wants voice)
+    // Send Voice Reply in parallel with Sheets order save
     const voiceEnabled = process.env.ENABLE_VOICE_REPLY === "true";
     let voiceSent = false;
 
@@ -119,10 +125,12 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Always send text if voice wasn't sent (or for confirmed orders so customer gets details in writing)
     if (!voiceSent || decision.orderConfirmed) {
       await sendWhatsAppText(customerPhone, decision.replyText);
     }
+
+    // Ensure Sheets order write finishes before serverless exit
+    await orderPromise;
 
     return NextResponse.json({ status: "ok", voiceSent }, { status: 200 });
   } catch (err) {
