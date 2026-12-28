@@ -14,7 +14,6 @@ export async function downloadWhatsAppMedia(
 ): Promise<{ base64: string; mimeType: string }> {
   const { token } = getWhatsAppConfig();
 
-  // 1. Get temporary media URL
   const metaRes = await fetch(
     `https://graph.facebook.com/${GRAPH_API_VERSION}/${mediaId}`,
     {
@@ -26,7 +25,6 @@ export async function downloadWhatsAppMedia(
   }
   const meta = (await metaRes.json()) as { url: string; mime_type: string };
 
-  // 2. Download binary bytes
   const fileRes = await fetch(meta.url, {
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -72,19 +70,24 @@ export async function sendWhatsAppText(to: string, body: string): Promise<void> 
 export async function sendWhatsAppAudio(
   to: string,
   audioBytes: Buffer,
-  mimeType: string = "audio/wav"
+  mimeType: string = "audio/mpeg"
 ): Promise<void> {
   const { token, phoneNumberId } = getWhatsAppConfig();
+  const cleanMime = mimeType.split(";")[0].trim();
 
-  // 1. Upload media to Meta
+  const ext = cleanMime.includes("ogg")
+    ? "ogg"
+    : cleanMime.includes("mp4")
+    ? "m4a"
+    : cleanMime.includes("aac")
+    ? "aac"
+    : "mp3";
+
+  // 1. Upload media to Meta with explicit type field (required for WhatsApp Cloud API)
   const form = new FormData();
   form.append("messaging_product", "whatsapp");
-  const ext = mimeType.includes("ogg")
-    ? "ogg"
-    : mimeType.includes("mpeg")
-    ? "mp3"
-    : "wav";
-  const blob = new Blob([new Uint8Array(audioBytes)], { type: mimeType });
+  form.append("type", cleanMime);
+  const blob = new Blob([new Uint8Array(audioBytes)], { type: cleanMime });
   form.append("file", blob, `reply.${ext}`);
 
   const uploadRes = await fetch(

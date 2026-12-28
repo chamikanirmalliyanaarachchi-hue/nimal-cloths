@@ -1,3 +1,4 @@
+import { Mp3Encoder } from "lamejs";
 import { StockItem } from "./sheets";
 
 export interface IncomingMedia {
@@ -81,7 +82,7 @@ export async function generateAgentReply(params: {
     throw new Error("Missing GEMINI_API_KEY");
   }
 
-  const model = process.env.GEMINI_BRAIN_MODEL || "gemini-2.5-flash";
+  const model = process.env.GEMINI_BRAIN_MODEL || "gemini-3.5-flash-lite";
   const parts: Array<Record<string, unknown>> = [];
 
   if (params.text) {
@@ -94,9 +95,11 @@ export async function generateAgentReply(params: {
 
   if (params.media) {
     for (const m of params.media) {
+      // Strip optional codec params like "; codecs=opus" for cleaner Gemini compatibility
+      const cleanMime = m.mimeType.split(";")[0].trim();
       parts.push({
         inline_data: {
-          mime_type: m.mimeType,
+          mime_type: cleanMime,
           data: m.base64,
         },
       });
@@ -129,7 +132,9 @@ export async function generateAgentReply(params: {
   try {
     const parsed = JSON.parse(rawText) as AgentDecision;
     return {
-      replyText: parsed.replyText || "සමාවෙන්න, මට ඒක පැහැදිලිව තේරුණේ නෑ. ආයෙත් කියන්න පුළුවන්ද?",
+      replyText:
+        parsed.replyText ||
+        "සමාවෙන්න, මට ඒක පැහැදිලිව තේරුණේ නෑ. ආයෙත් කියන්න පුළුවන්ද?",
       shouldSendVoice: Boolean(parsed.shouldSendVoice),
       needsHumanHandoff: Boolean(parsed.needsHumanHandoff),
       orderConfirmed: Boolean(parsed.orderConfirmed),
@@ -147,8 +152,8 @@ export async function generateAgentReply(params: {
 }
 
 /**
- * Generates Sinhala spoken audio via Gemini TTS API.
- * Returns PCM/WAV bytes wrapped in a WAV header if raw PCM is returned.
+ * Generates Sinhala spoken audio via Gemini TTS API and encodes raw PCM to MP3 (audio/mpeg)
+ * because WhatsApp Cloud API rejects audio/wav uploads.
  */
 export async function synthesizeSinhalaVoice(
   text: string
@@ -194,44 +199,44 @@ export async function synthesizeSinhalaVoice(
     const rawBytes = Buffer.from(inlineData.data, "base64");
     const mimeType: string = inlineData.mimeType || "audio/L16;rate=24000";
 
-    // WhatsApp requires a container format (e.g. WAV/MP3/OGG), not raw PCM
+    // Convert raw 16-bit PCM to WhatsApp-compatible MP3 (audio/mpeg)
     if (mimeType.includes("L16") || mimeType.includes("pcm")) {
       const sampleRateMatch = mimeType.match(/rate=(\d+)/);
       const sampleRate = sampleRateMatch ? Number(sampleRateMatch[1]) : 24000;
-      const wavBuffer = wrapPcmAsWav(rawBytes, sampleRate, 1, 16);
-      return { audio: wavBuffer, mimeType: "audio/wav" };
+      const mp3Buffer = encodePcmToMp3(rawBytes, sampleRate);
+      return { audio: mp3Buffer, mimeType: "audio/mpeg" };
     }
 
-    return { audio: rawBytes, mimeType };
+    return { audio: rawBytes, mimeType: mimeType.split(";")[0].trim() };
   } catch (err) {
     console.error("TTS synthesis error:", err);
     return null;
   }
 }
 
-function wrapPcmAsWav(
-  pcmData: Buffer,
-  sampleRate: number,
-  channels: number,
-  bitDepth: number
-): Buffer {
-  const byteRate = (sampleRate * channels * bitDepth) / 8;
-  const blockAlign = (channels * bitDepth) / 8;
-  const header = Buffer.alloc(44);
+function encodePcmToMp3(pcmBuffer: Buffer, sampleRate: number): Buffer {
+  const sampleCount = Math.floor(pcmBuffer.length / 2);
+  const samples = new Int16Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    samples[i] = pcmBuffer.readInt16LE(i * 2);
+  }
 
-  header.write("RIFF", 0);
-  header.writeUInt32LE(36 + pcmData.length, 4);
-  header.write("WAVE", 8);
-  header.write("fmt ", 12);
-  header.writeUInt32LE(16, 16); // PCM chunk size
-  header.writeUInt16LE(1, 20); // Audio format = PCM
-  header.writeUInt16LE(channels, 22);
-  header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(byteRate, 28);
-  header.writeUInt16LE(blockAlign, 32);
-  header.writeUInt16LE(bitDepth, 34);
-  header.write("data", 36);
-  header.writeUInt32LE(pcmData.length, 40);
+  const encoder = new Mp3Encoder(1, sampleRate, 64);
+  const chunks: Buffer[] = [];
+  const blockSize = 1152;
 
-  return Buffer.concat([header, pcmData]);
+  for (let i = 0; i < samples.length; i += blockSize) {
+    const slice = samples.subarray(i, i + blockSize);
+    const mp3buf = encoder.encodeBuffer(slice);
+    if (mp3buf.length > 0) {
+      chunks.push(Buffer.from(mp3buf));
+    }
+  }
+
+  const endBuf = encoder.flush();
+  if (endBuf.length > 0) {
+    chunks.push(Buffer.from(endBuf));
+  }
+
+  return Buffer.concat(chunks);
 }

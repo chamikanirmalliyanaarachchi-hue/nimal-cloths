@@ -93,19 +93,23 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 4. Send Voice Reply (if enabled & requested) OR fallback to Text Reply
+    // 4. Send Voice Reply (if enabled & requested) with safe text fallback
     const voiceEnabled = process.env.ENABLE_VOICE_REPLY === "true";
     let voiceSent = false;
 
     if (voiceEnabled && decision.shouldSendVoice) {
-      const audioRes = await synthesizeSinhalaVoice(decision.replyText);
-      if (audioRes) {
-        await sendWhatsAppAudio(
-          customerPhone,
-          audioRes.audio,
-          audioRes.mimeType
-        );
-        voiceSent = true;
+      try {
+        const audioRes = await synthesizeSinhalaVoice(decision.replyText);
+        if (audioRes) {
+          await sendWhatsAppAudio(
+            customerPhone,
+            audioRes.audio,
+            audioRes.mimeType
+          );
+          voiceSent = true;
+        }
+      } catch (audioErr) {
+        console.error("Voice reply failed, falling back to text:", audioErr);
       }
     }
 
@@ -117,7 +121,6 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ status: "ok", voiceSent }, { status: 200 });
   } catch (err) {
     console.error("Webhook error:", err);
-    // Always return 200 to Meta so it doesn't endlessly retry the same failing event
     return NextResponse.json({ status: "error" }, { status: 200 });
   }
 }
