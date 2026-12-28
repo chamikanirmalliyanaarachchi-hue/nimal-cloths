@@ -10,6 +10,11 @@ import {
   IncomingMedia,
   synthesizeSinhalaVoice,
 } from "@/lib/gemini";
+import {
+  appendChatTurn,
+  clearChatHistory,
+  getChatHistory,
+} from "@/lib/memory";
 
 interface WhatsAppWebhookMessage {
   id: string;
@@ -69,22 +74,28 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ status: "unsupported_type" }, { status: 200 });
     }
 
-    // 1. Fetch live stock from Google Sheets
+    // 1. Fetch live stock & recent conversation history
     const stockItems = await fetchStockItems();
+    const history = getChatHistory(customerPhone);
 
-    // 2. Ask Gemini Brain (multimodal)
+    // 2. Ask Gemini Brain (multimodal + multi-turn history)
     const decision = await generateAgentReply({
       text: userText || undefined,
       media: mediaList.length > 0 ? mediaList : undefined,
+      history,
       stockItems,
     });
 
-    // 3. Log confirmed order into Google Sheets
+    // 3. Save conversation turns (or reset after confirmed order)
     if (decision.orderConfirmed && decision.orderDetails) {
       await saveOrderToSheet({
         customerPhone,
         ...decision.orderDetails,
       });
+      clearChatHistory(customerPhone);
+    } else {
+      appendChatTurn(customerPhone, "user", decision.userSummary);
+      appendChatTurn(customerPhone, "model", decision.replyText);
     }
 
     // 4. Send Voice Reply whenever enabled AND (customer sent voice OR AI wants voice)

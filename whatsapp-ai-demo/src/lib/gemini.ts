@@ -6,6 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { Mp3Encoder } from "@breezystack/lamejs";
 import ffmpegPath from "ffmpeg-static";
+import type { ChatTurn } from "./memory";
 import { StockItem } from "./sheets";
 
 const execFileAsync = promisify(execFile);
@@ -17,6 +18,7 @@ export interface IncomingMedia {
 
 export interface AgentDecision {
   replyText: string;
+  userSummary: string;
   shouldSendVoice: boolean;
   needsHumanHandoff: boolean;
   orderConfirmed: boolean;
@@ -52,23 +54,25 @@ function buildSystemPrompt(stockItems: StockItem[]): string {
 
   return `
 You are a friendly Sri Lankan sales assistant for "${businessName}" replying on WhatsApp.
-Customers write or send voice notes in Sinhala, Singlish (Sinhala typed in English letters), or English, and may attach product photos.
+Customers write or send voice notes in Sinhala, Singlish, or English, and may send product photos.
 
-Rules:
-1. Reply naturally, politely, and concisely in Sinhala (matching a helpful Sri Lankan shop assistant — e.g., short, clear, warm).
-2. NEVER invent products, sizes, colors, or prices that are not listed in the Current Stock JSON below. If Qty is 0 or the item is missing, politely say it is currently out of stock.
-3. Delivery fees: Colombo = Rs. ${colomboFee}, Outstation = Rs. ${outstationFee}, Time = ${deliveryTime}.
-4. Do NOT set "orderConfirmed": true until you have ALL of: Customer Name, Delivery Address, Item, Size, Color, and Quantity. If anything is missing, ask politely for the missing details.
-5. When an order is confirmed, calculate totalLkr accurately (item price * qty + delivery fee).
-6. If the customer has a complaint, refund request, or question outside stock/orders, set "needsHumanHandoff": true and politely tell them our team will contact them shortly.
-7. Set "shouldSendVoice": true when the customer sent a voice note or a quick conversational reply fits nicely; keep replyText short (1-2 sentences) so voice replies stay around 4-8 seconds.
+CRITICAL RULES:
+1. KEEP REPLIES VERY SHORT: Reply in 1 short natural spoken Sinhala sentence (around 10-16 words max, ~3-5 seconds when spoken). Never ramble, never use bullet lists, never repeat details the customer already gave.
+2. REMEMBER THE CONVERSATION: Use the full chat history above! If the customer already told you the item/color/size in a previous message and NOW gives their name and address, DO NOT ask for the item again — immediately confirm the order and set "orderConfirmed": true!
+3. NO HALLUCINATION: Only quote items, colors, sizes, and prices listed in Current Stock JSON below. If Qty is 0 or missing, politely say it is out of stock.
+4. Delivery fees: Colombo = Rs. ${colomboFee}, Outstation = Rs. ${outstationFee}, Time = ${deliveryTime}.
+5. When collecting order details, only ask for what is STILL missing among: Item, Color, Size, Quantity (default 1 if obvious), Customer Name, Delivery Address.
+6. Set "orderConfirmed": true as soon as you have Item + Color + Size + Name + Address (from history + current message), and calculate totalLkr accurately (price * qty + delivery fee).
+7. In "userSummary", briefly summarize what the customer just asked or provided in English (e.g. "Customer asked for Black 2XL shirt" or "Customer gave name Kasun and address Galle") so future turns remember it accurately even for voice notes/photos.
+8. If the customer has a complaint or refund request, set "needsHumanHandoff": true and politely say our team will call them soon.
 
 Current Stock JSON:
 ${stockTable}
 
 Return ONLY valid JSON with this exact shape:
 {
-  "replyText": "Sinhala reply text here",
+  "replyText": "Short Sinhala reply (1 sentence)",
+  "userSummary": "Short English summary of customer's latest message",
   "shouldSendVoice": true,
   "needsHumanHandoff": false,
   "orderConfirmed": false,
@@ -90,6 +94,7 @@ If orderConfirmed is true, set orderDetails to:
 export async function generateAgentReply(params: {
   text?: string;
   media?: IncomingMedia[];
+  history?: ChatTurn[];
   stockItems: StockItem[];
 }): Promise<AgentDecision> {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -98,20 +103,32 @@ export async function generateAgentReply(params: {
   }
 
   const model = process.env.GEMINI_BRAIN_MODEL || "gemini-3.5-flash-lite";
-  const parts: Array<Record<string, unknown>> = [];
 
+  // Build multi-turn contents including prior conversation history
+  const contents: Array<{ role: "user" | "model"; parts: Array<Record<string, unknown>> }> = [];
+
+  if (params.history && params.history.length > 0) {
+    for (const turn of params.history) {
+      contents.push({
+        role: turn.role,
+        parts: [{ text: turn.text }],
+      });
+    }
+  }
+
+  const currentParts: Array<Record<string, unknown>> = [];
   if (params.text) {
-    parts.push({ text: params.text });
+    currentParts.push({ text: params.text });
   } else {
-    parts.push({
-      text: "The customer sent a media message (voice note or product photo). Listen/inspect carefully and respond.",
+    currentParts.push({
+      text: "The customer sent a voice note or product photo. Continue the conversation using the chat history above.",
     });
   }
 
   if (params.media) {
     for (const m of params.media) {
       const cleanMime = m.mimeType.split(";")[0].trim();
-      parts.push({
+      currentParts.push({
         inline_data: {
           mime_type: cleanMime,
           data: m.base64,
@@ -120,6 +137,8 @@ export async function generateAgentReply(params: {
     }
   }
 
+  contents.push({ role: "user", parts: currentParts });
+
   const res = await fetch(`${GEMINI_API_BASE}/${model}:generateContent?key=${apiKey}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -127,10 +146,10 @@ export async function generateAgentReply(params: {
       system_instruction: {
         parts: [{ text: buildSystemPrompt(params.stockItems) }],
       },
-      contents: [{ role: "user", parts }],
+      contents,
       generationConfig: {
         responseMimeType: "application/json",
-        temperature: 0.3,
+        temperature: 0.2,
       },
     }),
   });
@@ -149,6 +168,7 @@ export async function generateAgentReply(params: {
       replyText:
         parsed.replyText ||
         "සමාවෙන්න, මට ඒක පැහැදිලිව තේරුණේ නෑ. ආයෙත් කියන්න පුළුවන්ද?",
+      userSummary: parsed.userSummary || params.text || "Customer sent media message",
       shouldSendVoice: Boolean(parsed.shouldSendVoice),
       needsHumanHandoff: Boolean(parsed.needsHumanHandoff),
       orderConfirmed: Boolean(parsed.orderConfirmed),
@@ -156,7 +176,8 @@ export async function generateAgentReply(params: {
     };
   } catch {
     return {
-      replyText: rawText.slice(0, 400),
+      replyText: rawText.slice(0, 220),
+      userSummary: params.text || "Customer sent message",
       shouldSendVoice: false,
       needsHumanHandoff: false,
       orderConfirmed: false,
@@ -166,8 +187,8 @@ export async function generateAgentReply(params: {
 }
 
 /**
- * Generates Sinhala spoken audio via Gemini TTS API and converts to
- * mono OGG/Opus (audio/ogg) for a genuine WhatsApp Voice Note bubble (voice: true).
+ * Generates Sinhala spoken audio with ONE consistent locked voice (default: "Puck").
+ * Encodes to mono OGG/Opus (audio/ogg) for a genuine WhatsApp Voice Note bubble (voice: true).
  * Falls back to MP3 (audio/mpeg) if ffmpeg is unavailable.
  */
 export async function synthesizeSinhalaVoice(
@@ -177,6 +198,9 @@ export async function synthesizeSinhalaVoice(
   if (!apiKey) return null;
 
   const ttsModel = process.env.GEMINI_TTS_MODEL || "gemini-3.8-flash-tts";
+  // Lock ONE consistent voice across every single reply!
+  // Options: "Puck" (friendly male), "Charon" (calm male), "Kore" (warm female), "Aoede" (bright female)
+  const voiceName = process.env.GEMINI_TTS_VOICE || "Puck";
 
   try {
     const res = await fetch(
@@ -189,13 +213,21 @@ export async function synthesizeSinhalaVoice(
             {
               parts: [
                 {
-                  text: `Read this naturally in Sinhala as a friendly Sri Lankan shop assistant: ${text}`,
+                  // Verbatim transcript ONLY (do NOT prefix English instructions into text!)
+                  text: text.trim(),
                 },
               ],
             },
           ],
           generationConfig: {
             responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: {
+                  voiceName,
+                },
+              },
+            },
           },
         }),
       }
@@ -216,7 +248,6 @@ export async function synthesizeSinhalaVoice(
     const isRiffWav =
       rawBytes.length > 44 && rawBytes.subarray(0, 4).toString("ascii") === "RIFF";
 
-    // Build a clean WAV buffer for ffmpeg input
     let wavBytes: Buffer | null = null;
     let parsedPcm: { pcm: Buffer; sampleRate: number; channels: number } | null =
       null;
@@ -231,7 +262,6 @@ export async function synthesizeSinhalaVoice(
       parsedPcm = { pcm: rawBytes, sampleRate, channels: 1 };
     }
 
-    // Primary path: encode mono OGG/Opus with ffmpeg-static for real WhatsApp voice bubble
     if (wavBytes && ffmpegPath) {
       try {
         const oggBuffer = await encodeWavToOggOpus(wavBytes);
@@ -241,7 +271,6 @@ export async function synthesizeSinhalaVoice(
       }
     }
 
-    // Fallback path: pure-JS MP3 encoding
     if (parsedPcm) {
       const mp3Buffer = encodePcmToMp3(
         parsedPcm.pcm,
